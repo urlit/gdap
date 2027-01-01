@@ -659,6 +659,7 @@ kbd{background:#1a2440;border:1px solid #000;border-bottom:3px solid #000;border
 <script type="module">
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 const $=id=>document.getElementById(id);
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const fmtCoins=n=>Math.round(n).toLocaleString('ru-RU');
@@ -804,10 +805,11 @@ scene.add(new THREE.AmbientLight(0xffffff,0.6));
 const sunLight=new THREE.DirectionalLight(0xfff2d0,1.3);
 sunLight.position.set(120,200,100);sunLight.castShadow=true;
 sunLight.shadow.mapSize.width=1024;sunLight.shadow.mapSize.height=1024;
-sunLight.shadow.camera.left=-120;sunLight.shadow.camera.right=120;
-sunLight.shadow.camera.top=120;sunLight.shadow.camera.bottom=-120;
-sunLight.shadow.camera.far=400;sunLight.shadow.bias=-0.001;
-scene.add(sunLight);
+/* shadow-камера меньше (±60) и следует за машиной → тени резче, в shadow-проходе только ближние объекты */
+sunLight.shadow.camera.left=-60;sunLight.shadow.camera.right=60;
+sunLight.shadow.camera.top=60;sunLight.shadow.camera.bottom=-60;
+sunLight.shadow.camera.far=500;sunLight.shadow.bias=-0.0008;
+scene.add(sunLight);scene.add(sunLight.target);
 scene.add(new THREE.HemisphereLight(0x8899cc,0x223344,0.5));
 const LAKE={x:100,z:100,rSlope:62,rBottom:56,depth:2.4};
 const RALLY={x0:-400,x1:-207,z0:-400,z1:-7,cx:-303.5,cz:-203.5,ax:70,bz:170,bed:3.5,bank:10,depth:2.2};
@@ -1500,8 +1502,40 @@ const wheelGeo=new THREE.CylinderGeometry(0.42,0.42,0.35,14);wheelGeo.rotateZ(Ma
 const rimGeo=new THREE.CylinderGeometry(0.28,0.28,0.37,6);rimGeo.rotateZ(Math.PI/2);
 const gltfLoader=new GLTFLoader();
 const glbCache=new Map();
+/* ОПТИМИЗАЦИЯ GLB: сливаем десятки мелких мешей модели в 1–3 меша → в разы меньше draw calls */
+function optimizeGLBScene(root){
+root.updateMatrixWorld(true);
+let skinned=false;root.traverse(o=>{if(o.isSkinnedMesh)skinned=true;});
+if(skinned)return root;
+const out=new THREE.Group();const keepNodes=[];const buckets=new Map();let meshCount=0;
+root.traverse(o=>{
+if(o.visible===false)return;
+if(o.isMesh&&o.geometry&&o.geometry.attributes.position){meshCount++;
+const g=o.geometry,mat=o.material;
+const morph=g.morphAttributes&&Object.keys(g.morphAttributes).length>0;
+if(Array.isArray(mat)||morph||!mat){keepNodes.push(o);return;}
+const sig=Object.keys(g.attributes).sort().join(',')+'|'+(g.index?'i':'n');
+const key=mat.uuid+'|'+sig;
+let b=buckets.get(key);if(!b){b={mat:mat,geos:[]};buckets.set(key,b);}
+b.geos.push(g.clone().applyMatrix4(o.matrixWorld));}
+else if(o.isLineSegments||o.isLine||o.isPoints)keepNodes.push(o);});
+if(meshCount<2)return root;
+for(const b of buckets.values()){
+let merged=null;
+try{merged=mergeGeometries(b.geos,false);}catch(e){merged=null;}
+if(merged&&merged.attributes.position&&merged.attributes.position.count>0){
+const mesh=new THREE.Mesh(merged,b.mat);mesh.castShadow=true;mesh.receiveShadow=true;out.add(mesh);
+b.geos.forEach(g=>g.dispose());}
+else for(const g of b.geos){const mesh=new THREE.Mesh(g,b.mat);mesh.castShadow=true;mesh.receiveShadow=true;out.add(mesh);}}
+const wp=new THREE.Vector3(),wq=new THREE.Quaternion(),ws=new THREE.Vector3();
+for(const o of keepNodes){
+o.matrixWorld.decompose(wp,wq,ws);o.position.copy(wp);o.quaternion.copy(wq);o.scale.copy(ws);out.add(o);}
+return out;}
 function loadGLB(url){if(glbCache.has(url))return glbCache.get(url);
-const p=new Promise((res,rej)=>gltfLoader.load(url,g=>res(g.scene),undefined,rej));glbCache.set(url,p);return p;}
+const p=new Promise((res,rej)=>gltfLoader.load(url,g=>{
+let scene;try{scene=optimizeGLBScene(g.scene);}catch(e){scene=g.scene;}
+res(scene);},undefined,err=>{glbCache.delete(url);rej(err);}));
+glbCache.set(url,p);return p;}
 function normalizeGLB(root,targetLength=4.6){
 const wrapper=new THREE.Group();const inner=new THREE.Group();wrapper.add(inner);inner.add(root);
 const box=new THREE.Box3().setFromObject(inner);
@@ -1662,6 +1696,17 @@ async function ensureCar(){if(!car||spawnedId!==selectedCarId)await spawnPlayerC
 const npcs=[];const NPC_COUNT=25;
 const NPC_COLORS=[0x9E9E9E,0x607D8B,0x795548,0x455A64,0x8D6E63];
 const npcDef={color:0x888888,cabinColor:0x111111,bodyW:1.610,bodyH:0.6,bodyL:4.360,modelUrl:'vehicle_-_renault_12.glb'};
+/* ПРЕЗАРЯДКА: грузим все GLB в фоне (по одному, с паузами), чтобы в гараже/гонке/трафике не было фризов */
+let glbPreloadStarted=false;
+function preloadCarGLBs(){
+if(glbPreloadStarted)return;glbPreloadStarted=true;
+const sel=CAR_DEFS.find(d=>d.id===selectedCarId);
+const urls=[...new Set([sel&&sel.modelUrl,npcDef.modelUrl,...CAR_DEFS.map(d=>d.modelUrl)].filter(Boolean))];
+let i=0;
+const step=()=>{if(i>=urls.length)return;
+loadGLB(urls[i++]).catch(()=>{}).finally(()=>setTimeout(step,60));};
+setTimeout(step,600);}
+preloadCarGLBs();
 const DIRS=[{dx:1,dz:0,angle:Math.PI/2},{dx:0,dz:1,angle:0},{dx:-1,dz:0,angle:-Math.PI/2},{dx:0,dz:-1,angle:Math.PI}];
 const LANE_OFFSET=roadWidth/4;
 function computeLanePos(roadPos,dir){
@@ -1669,7 +1714,10 @@ if(dir.dx===1)return roadPos+LANE_OFFSET;if(dir.dx===-1)return roadPos-LANE_OFFS
 if(dir.dz===1)return roadPos-LANE_OFFSET;if(dir.dz===-1)return roadPos+LANE_OFFSET;}
 async function spawnNPC(){
 const def={...npcDef,color:NPC_COLORS[Math.floor(Math.random()*NPC_COLORS.length)]};
-const model=await buildCarModel(def);scene.add(model);
+const model=await buildCarModel(def);
+/* у трафика отключаем тени — минус ~25 объектов в shadow-проходе каждый кадр */
+model.traverse(o=>{if(o.isMesh){o.castShadow=false;o.receiveShadow=false;}});
+scene.add(model);
 const roadChoice=Math.floor(Math.random()*roadPositions.length*2);
 let dirIdx,posX,posZ;
 if(roadChoice<roadPositions.length){
@@ -2731,7 +2779,8 @@ $('actRow').style.transform='translateX('+((1-actionPos)*ACT_STEP).toFixed(1)+'p
 const x=garagePos*G_SPACING;
 garageCam.position.set(x,2.6,9.5);
 garageCam.lookAt(x,0.9,0);
-garageCars.forEach((c,i)=>{c.grp.rotation.y=t2*0.5+i*0.7;});}
+/* показываем только соседние с камерой машины — дальние в тумане и так не видны */
+garageCars.forEach((c,i)=>{const v=Math.abs(i-garagePos)<4.5;c.grp.visible=v;if(c.ring)c.ring.visible=v;if(v)c.grp.rotation.y=t2*0.5+i*0.7;});}
 const raycaster=new THREE.Raycaster(),ndc=new THREE.Vector2();
 function garagePick(e){
 if(!garageBuilt)return;
@@ -3509,6 +3558,9 @@ function animate(){
 requestAnimationFrame(animate);
 const dt=Math.min(clock.getDelta(),0.05);
 globalT+=dt;
+/* солнце следует за машиной — маленькая shadow-камера вместо гигантской */
+sunLight.position.set(carState.posX+90,180,carState.posZ+80);
+sunLight.target.position.set(carState.posX,0,carState.posZ);
 if(!$('mWheel').classList.contains('hidden'))updateWheel(dt);
 if(gameState==='garage'&&garageBuilt){
 updateGarage(dt,globalT);
